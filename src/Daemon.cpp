@@ -200,17 +200,34 @@ void Daemon::_handle_client(int index) {
         message.pop_back();
     if (!message.empty()) {
         try {
-            if (message == "quit") {
-                _logger.report("Request quit");
-                _running = 0;
-            } else {
-                _logger.report("User Input: " + message);
-            }
+            _handle_command(message);
         } catch (const std::exception &) {
             _logger.report("Failed to log client message", ERROR);
             throw;
         }
     }
+}
+
+Daemon::Command Daemon::_parse_command(const std::string &command) const {
+    if (command == "quit")
+        return (QUIT);
+    return (UNKNOWN);
+}
+
+void Daemon::_handle_command(const std::string &command) {
+    switch (_parse_command(command)) {
+        case QUIT:
+            _quit();
+            break;
+        default:
+            _logger.report("User Input: " + command);
+            break;
+    }
+}
+
+void Daemon::_quit(void) {
+    _logger.report("Request quit");
+    _running = 0;
 }
 
 void Daemon::_close_sockets(void) {

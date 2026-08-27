@@ -18,8 +18,16 @@ class Daemon {
         void _setup_socket(void);
         void _accept_client(void);
         void _handle_client(int index);
+        void _handle_command(const std::string &command);
+        void _quit(void);
         void _close_sockets(void);
         [[noreturn]] void _fail(const std::string &message, int errnum);
+
+        enum Command {
+            QUIT,
+            UNKNOWN
+        };
+        Command _parse_command(const std::string &command) const;
 
         Tintin_reporter     _logger;
         std::string         _lock_file_path;
