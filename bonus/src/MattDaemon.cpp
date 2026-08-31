@@ -1,6 +1,6 @@
 #include <unistd.h>
 #include <iostream>
-#include "../inc/Daemon.hpp"
+#include "Daemon.hpp"
 
 int main(int argc, char **argv) {
     (void)argc;

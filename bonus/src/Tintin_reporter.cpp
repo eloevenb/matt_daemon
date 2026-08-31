@@ -1,4 +1,4 @@
-#include "../inc/Tintin_reporter.hpp"
+#include "Tintin_reporter.hpp"
 #include <ctime>
 #include <filesystem>
 #include <stdexcept>
@@ -8,17 +8,13 @@ Tintin_reporter::Tintin_reporter(const std::string &log_directory, const std::st
     _log_directory = log_directory;
     _log_file_name = log_file_name;
     _log_name = log_name;
-    _log_file.open(_log_directory + "/" + _log_file_name, std::ios::app);
-}
-
-Tintin_reporter::Tintin_reporter(void) {
-    _log_directory = "/var/log/matt_daemon";
-    _log_file_name = "Matt_daemon.log";
-    _log_name = "Matt_daemon";
     if (!std::filesystem::exists(_log_directory)) {
         std::filesystem::create_directories(_log_directory);
     }
     _log_file.open(_log_directory + "/" + _log_file_name, std::ios::app);
+}
+
+Tintin_reporter::Tintin_reporter(void) {
 }
 
 Tintin_reporter::Tintin_reporter(const Tintin_reporter &other) {

@@ -1,4 +1,6 @@
-#include "../inc/Daemon.hpp"
+#include "Daemon.hpp"
+#include "SecureSession.hpp"
+#include "KeyStore.hpp"
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/file.h>
@@ -8,16 +10,25 @@
 #include <netinet/in.h>
 #include <signal.h>
 #include <cerrno>
-#include <iostream>
+#include <cstdlib>
 #include <system_error>
+#include <vector>
 
 volatile std::sig_atomic_t Daemon::_running = 1;
 volatile std::sig_atomic_t Daemon::_received_signal = 0;
 
 Daemon::Daemon(void) {
-    _logger = Tintin_reporter("/var/log/matt_daemon", "Matt_daemon.log", "Matt_daemon");
-    _lock_file_path = "/var/lock/matt_daemon.lock";
-    _port = 4242;
+    const char *log_dir_env = getenv("MATT_LOG_DIR");
+    _log_dir = log_dir_env ? log_dir_env : "/var/log/matt_daemon";
+    const char *lock_dir_env = getenv("MATT_LOCK_DIR");
+    _lock_dir = lock_dir_env ? lock_dir_env : "/var/lock";
+    const char *keys_dir_env = getenv("MATT_KEYS_DIR");
+    _keys_dir = keys_dir_env ? keys_dir_env : "/etc/matt_daemon/keys";
+    const char *port_env = getenv("MATT_PORT");
+    _port = port_env ? std::atoi(port_env) : 4242;
+
+    _logger = Tintin_reporter(_log_dir, "Matt_daemon.log", "Matt_daemon");
+    _lock_file_path = _lock_dir + "/matt_daemon.lock";
     _listen_fd = -1;
     for (int i = 0; i < _max_clients; i++)
         _client_fds[i] = -1;
@@ -46,23 +57,37 @@ Daemon::~Daemon(void) {
 
 Daemon::Daemon(const Daemon &other) {
     _logger = other._logger;
+    _log_dir = other._log_dir;
+    _lock_dir = other._lock_dir;
+    _keys_dir = other._keys_dir;
     _lock_file_path = other._lock_file_path;
     _lock_file_fd = other._lock_file_fd;
     _port = other._port;
     _listen_fd = other._listen_fd;
-    for (int i = 0; i < _max_clients; i++)
+    _host_key = other._host_key;
+    _authorized_clients = other._authorized_clients;
+    for (int i = 0; i < _max_clients; i++) {
         _client_fds[i] = other._client_fds[i];
+        _sessions[i].reset();
+    }
 }
 
 Daemon &Daemon::operator=(const Daemon &other) {
     if (this != &other) {
         _logger = other._logger;
+        _log_dir = other._log_dir;
+        _lock_dir = other._lock_dir;
+        _keys_dir = other._keys_dir;
         _lock_file_path = other._lock_file_path;
         _lock_file_fd = other._lock_file_fd;
         _port = other._port;
         _listen_fd = other._listen_fd;
-        for (int i = 0; i < _max_clients; i++)
+        _host_key = other._host_key;
+        _authorized_clients = other._authorized_clients;
+        for (int i = 0; i < _max_clients; i++) {
             _client_fds[i] = other._client_fds[i];
+            _sessions[i].reset();
+        }
     }
     return (*this);
 }
@@ -81,6 +106,8 @@ void Daemon::_setup_signal_handlers(void) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGQUIT, &sa, NULL);
+    sa.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &sa, NULL);
 }
 
 void Daemon::_daemonize(void) {
@@ -134,6 +161,12 @@ void Daemon::_daemonize(void) {
         close(devnull);
 }
 
+void Daemon::_load_keys(void) {
+    _host_key = crypto::KeyStore::load_or_generate_host_key(_keys_dir);
+    _authorized_clients = crypto::KeyStore::load_authorized_client_keys(_keys_dir);
+    _logger.report("Loaded host key and " + std::to_string(_authorized_clients.size()) + " authorized client keys");
+}
+
 void Daemon::_setup_socket(void) {
     int opt = 1;
     struct sockaddr_in addr = {};
@@ -174,9 +207,24 @@ void Daemon::_accept_client(void) {
         return;
     for (int i = 0; i < _max_clients; i++) {
         if (_client_fds[i] == -1) {
-            _client_fds[i] = fd;
-            _logger.report("Client connected");
-            return;
+            try {
+                _sessions[i] = std::make_unique<crypto::SecureSession>(_host_key, _authorized_clients);
+                if (!_sessions[i]->server_handshake(fd)) {
+                    _logger.report("Secure handshake failed", WARNING);
+                    _sessions[i].reset();
+                    close(fd);
+                    return;
+                }
+                _client_fds[i] = fd;
+                _logger.report("Client connected and authenticated");
+                _send_response(i, "Welcome to Matt_daemon.");
+                return;
+            } catch (const std::exception &e) {
+                _logger.report(std::string("Handshake error: ") + e.what(), ERROR);
+                _sessions[i].reset();
+                close(fd);
+                return;
+            }
         }
     }
     _logger.report("Max clients reached, connection rejected");
@@ -184,6 +232,37 @@ void Daemon::_accept_client(void) {
 }
 
 void Daemon::_handle_client(int index) {
+    if (_sessions[index] != nullptr && _sessions[index]->is_established()) {
+        crypto::SecureSession::MessageType type;
+        std::vector<uint8_t> payload;
+        if (!_sessions[index]->receive_message(_client_fds[index], type, payload)) {
+            close(_client_fds[index]);
+            _client_fds[index] = -1;
+            _sessions[index].reset();
+            _logger.report("Client disconnected");
+            return;
+        }
+        if (type == crypto::SecureSession::MSG_QUIT) {
+            _logger.report("Client requested quit");
+            _quit();
+            return;
+        }
+        std::string message(payload.begin(), payload.end());
+        while (!message.empty() && (message.back() == '\n' || message.back() == '\r'))
+            message.pop_back();
+        if (!message.empty()) {
+            try {
+                std::string response = _handle_command(message);
+                _send_response(index, response);
+            } catch (const std::exception &) {
+                _logger.report("Failed to log client message", ERROR);
+                _send_response(index, "Error: failed to process command");
+                throw;
+            }
+        }
+        return;
+    }
+
     char buffer[1024];
     ssize_t n = recv(_client_fds[index], buffer, sizeof(buffer) - 1, 0);
 
@@ -199,9 +278,11 @@ void Daemon::_handle_client(int index) {
         message.pop_back();
     if (!message.empty()) {
         try {
-            _handle_command(message);
+            std::string response = _handle_command(message);
+            _send_response(index, response);
         } catch (const std::exception &) {
             _logger.report("Failed to log client message", ERROR);
+            _send_response(index, "Error: failed to process command");
             throw;
         }
     }
@@ -213,14 +294,38 @@ Daemon::Command Daemon::_parse_command(const std::string &command) const {
     return (UNKNOWN);
 }
 
-void Daemon::_handle_command(const std::string &command) {
+std::string Daemon::_handle_command(const std::string &command) {
     switch (_parse_command(command)) {
         case QUIT:
             _quit();
-            break;
+            return ("Daemon is shutting down.");
         default:
             _logger.report("User Input: " + command);
-            break;
+            return ("ACK: " + command);
+    }
+}
+
+void Daemon::_send_response(int index, const std::string &response) {
+    if (index < 0 || index >= _max_clients || _client_fds[index] == -1)
+        return;
+    std::string message = response;
+    if (message.empty() || message.back() != '\n')
+        message += '\n';
+    if (_sessions[index] != nullptr && _sessions[index]->is_established()) {
+        std::vector<uint8_t> payload(message.begin(), message.end());
+        if (!_sessions[index]->send_message(_client_fds[index], crypto::SecureSession::MSG_DATA, payload)) {
+            _logger.report("Failed to send encrypted response to client", WARNING);
+        }
+        return;
+    }
+    size_t total = 0;
+    while (total < message.size()) {
+        ssize_t sent = ::send(_client_fds[index], message.c_str() + total, message.size() - total, 0);
+        if (sent == -1) {
+            _logger.report("Failed to send response to client", WARNING);
+            return;
+        }
+        total += static_cast<size_t>(sent);
     }
 }
 
@@ -239,6 +344,7 @@ void Daemon::_close_sockets(void) {
             close(_client_fds[i]);
             _client_fds[i] = -1;
         }
+        _sessions[i].reset();
     }
 }
 
@@ -255,10 +361,16 @@ void Daemon::run(void) {
     _running = 1;
     _logger.report("Started.");
     _logger.report("Creating server.");
+    _load_keys();
     _setup_socket();
     _logger.report("Server created.");
-    _logger.report("Entering daemon mode.");
-    _daemonize();
+    const char *foreground_env = getenv("MATT_FOREGROUND");
+    if (foreground_env != nullptr && std::string(foreground_env) == "1") {
+        _logger.report("Running in foreground mode.");
+    } else {
+        _logger.report("Entering daemon mode.");
+        _daemonize();
+    }
     _logger.reopen();
     _logger.report("started. PID: " + std::to_string(getpid()));
     while (_running) {

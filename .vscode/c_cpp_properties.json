@@ -4,19 +4,7 @@
             "name": "Linux",
             "includePath": [
                 "${workspaceFolder}/inc",
-                "${workspaceFolder}/bonus/inc",
-                "/usr/include/x86_64-linux-gnu/qt6",
-                "/usr/include/x86_64-linux-gnu/qt6/QtCore",
-                "/usr/include/x86_64-linux-gnu/qt6/QtWidgets",
-                "/usr/include/x86_64-linux-gnu/qt6/QtGui",
-                "/usr/include/x86_64-linux-gnu/qt6/QtConcurrent",
-                "/usr/include/qtermwidget6"
-            ],
-            "defines": [
-                "QT_CORE_LIB",
-                "QT_WIDGETS_LIB",
-                "QT_GUI_LIB",
-                "QT_CONCURRENT_LIB"
+                "${workspaceFolder}/bonus/inc"
             ],
             "cppStandard": "c++17",
             "compilerPath": "/usr/bin/g++",

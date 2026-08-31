@@ -1,19 +1,14 @@
 If:
-  PathMatch: .*/bonus/.*
+  PathExclude: .*/bonus/.*
+CompileFlags:
+  Add:
+    - -std=c++17
+    - -Iinc
+---
+If:
+  PathMatch: ['.*/bonus/.*', 'bonus/.*']
 CompileFlags:
   Add:
     - -std=c++17
     - -Ibonus/inc
-    - -I/usr/include/x86_64-linux-gnu/qt6
-    - -I/usr/include/x86_64-linux-gnu/qt6/QtCore
-    - -I/usr/include/x86_64-linux-gnu/qt6/QtWidgets
-    - -I/usr/include/x86_64-linux-gnu/qt6/QtGui
-    - -I/usr/include/x86_64-linux-gnu/qt6/QtConcurrent
-    - -I/usr/include/qtermwidget6
-    - -I/usr/lib/x86_64-linux-gnu/qt6/mkspecs/linux-g++
-    - -D_REENTRANT
-    - -DQT_NO_DEBUG
-    - -DQT_CORE_LIB
-    - -DQT_WIDGETS_LIB
-    - -DQT_GUI_LIB
-    - -DQT_CONCURRENT_LIB
+    - -Iinc
