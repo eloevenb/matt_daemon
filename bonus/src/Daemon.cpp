@@ -3,7 +3,9 @@
 #include <unistd.h>
 #include <sys/file.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <cerrno>
 #include <iostream>
@@ -15,6 +17,10 @@ volatile std::sig_atomic_t Daemon::_received_signal = 0;
 Daemon::Daemon(void) {
     _logger = Tintin_reporter("/var/log/matt_daemon", "Matt_daemon.log", "Matt_daemon");
     _lock_file_path = "/var/lock/matt_daemon.lock";
+    _port = 4242;
+    _listen_fd = -1;
+    for (int i = 0; i < _max_clients; i++)
+        _client_fds[i] = -1;
     _lock_file_fd = open(_lock_file_path.c_str(), O_CREAT | O_RDWR, 0644);
     if (_lock_file_fd == -1)
         _fail("Failed to create lock file", errno);
@@ -28,7 +34,7 @@ Daemon::Daemon(void) {
 }
 
 Daemon::~Daemon(void) {
-    _server.stop();
+    _close_sockets();
     if (_lock_file_fd != -1) {
         flock(_lock_file_fd, LOCK_UN);
         close(_lock_file_fd);
@@ -40,27 +46,28 @@ Daemon::~Daemon(void) {
 
 Daemon::Daemon(const Daemon &other) {
     _logger = other._logger;
-    _server = other._server;
     _lock_file_path = other._lock_file_path;
     _lock_file_fd = other._lock_file_fd;
+    _port = other._port;
+    _listen_fd = other._listen_fd;
+    for (int i = 0; i < _max_clients; i++)
+        _client_fds[i] = other._client_fds[i];
 }
 
 Daemon &Daemon::operator=(const Daemon &other) {
     if (this != &other) {
         _logger = other._logger;
-        _server = other._server;
         _lock_file_path = other._lock_file_path;
         _lock_file_fd = other._lock_file_fd;
+        _port = other._port;
+        _listen_fd = other._listen_fd;
+        for (int i = 0; i < _max_clients; i++)
+            _client_fds[i] = other._client_fds[i];
     }
     return (*this);
 }
 
 void Daemon::_signal_handler(int signum) {
-    if (signum == SIGCHLD) {
-        while (waitpid(-1, NULL, WNOHANG) > 0)
-            ;
-        return;
-    }
     _received_signal = signum;
     _running = 0;
 }
@@ -74,7 +81,6 @@ void Daemon::_setup_signal_handlers(void) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGQUIT, &sa, NULL);
-    sigaction(SIGCHLD, &sa, NULL);
 }
 
 void Daemon::_daemonize(void) {
@@ -90,8 +96,7 @@ void Daemon::_daemonize(void) {
         pid_t daemon_pid = 0;
 
         close(pid_pipe[1]);
-        if (read(pid_pipe[0], &daemon_pid, sizeof(daemon_pid)) == sizeof(daemon_pid))
-            std::cout << "Matt_daemon pid: " << daemon_pid << std::endl;
+        read(pid_pipe[0], &daemon_pid, sizeof(daemon_pid));
         close(pid_pipe[0]);
         _exit(0);
     }
@@ -129,6 +134,114 @@ void Daemon::_daemonize(void) {
         close(devnull);
 }
 
+void Daemon::_setup_socket(void) {
+    int opt = 1;
+    struct sockaddr_in addr = {};
+
+    _listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (_listen_fd < 0)
+        _fail("Failed to create socket", errno);
+    if (setsockopt(_listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
+        int errnum = errno;
+        close(_listen_fd);
+        _listen_fd = -1;
+        _fail("Failed to set socket options", errnum);
+    }
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(_port);
+    if (bind(_listen_fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0) {
+        int errnum = errno;
+        close(_listen_fd);
+        _listen_fd = -1;
+        if (errnum == EADDRINUSE)
+            throw std::system_error(errnum, std::generic_category(), "Matt_daemon is already running");
+        _fail("Failed to bind socket", errnum);
+    }
+    if (listen(_listen_fd, _max_clients) < 0) {
+        int errnum = errno;
+        close(_listen_fd);
+        _listen_fd = -1;
+        _fail("Failed to listen on socket", errnum);
+    }
+    _logger.report("Listening on port " + std::to_string(_port));
+}
+
+void Daemon::_accept_client(void) {
+    int fd = accept(_listen_fd, NULL, NULL);
+
+    if (fd < 0)
+        return;
+    for (int i = 0; i < _max_clients; i++) {
+        if (_client_fds[i] == -1) {
+            _client_fds[i] = fd;
+            _logger.report("Client connected");
+            return;
+        }
+    }
+    _logger.report("Max clients reached, connection rejected");
+    close(fd);
+}
+
+void Daemon::_handle_client(int index) {
+    char buffer[1024];
+    ssize_t n = recv(_client_fds[index], buffer, sizeof(buffer) - 1, 0);
+
+    if (n <= 0) {
+        close(_client_fds[index]);
+        _client_fds[index] = -1;
+        _logger.report("Client disconnected");
+        return;
+    }
+    buffer[n] = '\0';
+    std::string message(buffer);
+    while (!message.empty() && (message.back() == '\n' || message.back() == '\r'))
+        message.pop_back();
+    if (!message.empty()) {
+        try {
+            _handle_command(message);
+        } catch (const std::exception &) {
+            _logger.report("Failed to log client message", ERROR);
+            throw;
+        }
+    }
+}
+
+Daemon::Command Daemon::_parse_command(const std::string &command) const {
+    if (command == "quit")
+        return (QUIT);
+    return (UNKNOWN);
+}
+
+void Daemon::_handle_command(const std::string &command) {
+    switch (_parse_command(command)) {
+        case QUIT:
+            _quit();
+            break;
+        default:
+            _logger.report("User Input: " + command);
+            break;
+    }
+}
+
+void Daemon::_quit(void) {
+    _logger.report("Request quit");
+    _running = 0;
+}
+
+void Daemon::_close_sockets(void) {
+    if (_listen_fd != -1) {
+        close(_listen_fd);
+        _listen_fd = -1;
+    }
+    for (int i = 0; i < _max_clients; i++) {
+        if (_client_fds[i] != -1) {
+            close(_client_fds[i]);
+            _client_fds[i] = -1;
+        }
+    }
+}
+
 void Daemon::_fail(const std::string &message, int errnum) {
     std::system_error err(errnum, std::generic_category());
 
@@ -142,16 +255,38 @@ void Daemon::run(void) {
     _running = 1;
     _logger.report("Started.");
     _logger.report("Creating server.");
-    _server.start();
+    _setup_socket();
     _logger.report("Server created.");
     _logger.report("Entering daemon mode.");
     _daemonize();
     _logger.reopen();
-    _server.reopen_log();
     _logger.report("started. PID: " + std::to_string(getpid()));
     while (_running) {
-        if (!_server.poll())
+        fd_set readfds;
+        int max_fd = _listen_fd;
+
+        FD_ZERO(&readfds);
+        FD_SET(_listen_fd, &readfds);
+        for (int i = 0; i < _max_clients; i++) {
+            if (_client_fds[i] != -1) {
+                FD_SET(_client_fds[i], &readfds);
+                if (_client_fds[i] > max_fd)
+                    max_fd = _client_fds[i];
+            }
+        }
+        int activity = select(max_fd + 1, &readfds, NULL, NULL, NULL);
+        if (activity < 0) {
+            if (errno == EINTR)
+                continue;
+            _logger.report("select() failed");
             break;
+        }
+        if (FD_ISSET(_listen_fd, &readfds))
+            _accept_client();
+        for (int i = 0; i < _max_clients; i++) {
+            if (_client_fds[i] != -1 && FD_ISSET(_client_fds[i], &readfds))
+                _handle_client(i);
+        }
     }
     switch (_received_signal) {
         case SIGINT:

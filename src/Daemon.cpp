@@ -8,7 +8,6 @@
 #include <netinet/in.h>
 #include <signal.h>
 #include <cerrno>
-#include <iostream>
 #include <system_error>
 
 volatile std::sig_atomic_t Daemon::_running = 1;
@@ -96,8 +95,7 @@ void Daemon::_daemonize(void) {
         pid_t daemon_pid = 0;
 
         close(pid_pipe[1]);
-        if (read(pid_pipe[0], &daemon_pid, sizeof(daemon_pid)) == sizeof(daemon_pid))
-            std::cout << "Matt_daemon pid: " << daemon_pid << std::endl;
+        read(pid_pipe[0], &daemon_pid, sizeof(daemon_pid));
         close(pid_pipe[0]);
         _exit(0);
     }
