@@ -1,7 +1,9 @@
 #pragma once
 
-#include <string>
+#include <cstdint>
 #include <fstream>
+#include <string>
+#include <vector>
 
 enum Log_level {
     INFO,
@@ -17,6 +19,8 @@ class Tintin_reporter {
         Tintin_reporter &operator=(const Tintin_reporter &other);
         ~Tintin_reporter(void);
         void report(const std::string &message, Log_level level = INFO);
+        void report_hex(const std::string &label, const std::vector<uint8_t> &data);
+        void report_raw(const std::string &label, const std::vector<uint8_t> &data);
         void reopen(void);
     private:
         std::string _get_timestamp(void) const;
@@ -26,4 +30,6 @@ class Tintin_reporter {
         std::string _log_name;
 
         const std::string _log_levels[3] = { "INFO", "WARNING", "ERROR" };
+
+        void _write_dump(const std::vector<uint8_t> &data, bool with_ascii);
 };

@@ -6,6 +6,7 @@
 #include "ChaCha20Poly1305.hpp"
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -45,6 +46,9 @@ public:
     bool is_established() const;
     const std::string &peer_version() const;
 
+    // encrypted=true: ciphertext before decrypt (hex). encrypted=false: handshake (ascii+hex).
+    void set_raw_log(std::function<void(const std::string &label, const std::vector<uint8_t> &data, bool encrypted)> cb);
+
 private:
     State _state;
     bool _is_server;
@@ -65,6 +69,7 @@ private:
     uint64_t _recv_counter;
 
     std::string _peer_version;
+    std::function<void(const std::string &label, const std::vector<uint8_t> &data, bool encrypted)> _raw_log;
 
     bool _send_all(int socket_fd, const std::vector<uint8_t> &data);
     bool _recv_all(int socket_fd, std::vector<uint8_t> &data, size_t len);
@@ -75,6 +80,8 @@ private:
     void _append_transcript(const uint8_t *data, size_t len);
     void _derive_keys();
     bool _increment_nonce(std::array<uint8_t, 12> &nonce, uint64_t &counter);
+    void _log_preauth(const std::string &label, const std::vector<uint8_t> &data);
+    void _log_cipher(const std::string &label, const std::vector<uint8_t> &data);
 };
 
 } // namespace crypto

@@ -17,7 +17,10 @@
 volatile std::sig_atomic_t Daemon::_running = 1;
 volatile std::sig_atomic_t Daemon::_received_signal = 0;
 
-Daemon::Daemon(void) {
+Daemon::Daemon(void) : _lock_file_fd(-1), _port(4242), _listen_fd(-1) {
+    for (int i = 0; i < _max_clients; i++)
+        _client_fds[i] = -1;
+
     const char *log_dir_env = getenv("MATT_LOG_DIR");
     _log_dir = log_dir_env ? log_dir_env : "/var/log/matt_daemon";
     const char *lock_dir_env = getenv("MATT_LOCK_DIR");
@@ -28,10 +31,8 @@ Daemon::Daemon(void) {
     _port = port_env ? std::atoi(port_env) : 4242;
 
     _logger = Tintin_reporter(_log_dir, "Matt_daemon.log", "Matt_daemon");
+    _raw_logger = Tintin_reporter(_log_dir, "Matt_daemon_raw.log", "Matt_daemon_raw");
     _lock_file_path = _lock_dir + "/matt_daemon.lock";
-    _listen_fd = -1;
-    for (int i = 0; i < _max_clients; i++)
-        _client_fds[i] = -1;
     _lock_file_fd = open(_lock_file_path.c_str(), O_CREAT | O_RDWR, 0644);
     if (_lock_file_fd == -1)
         _fail("Failed to create lock file", errno);
@@ -57,6 +58,7 @@ Daemon::~Daemon(void) {
 
 Daemon::Daemon(const Daemon &other) {
     _logger = other._logger;
+    _raw_logger = other._raw_logger;
     _log_dir = other._log_dir;
     _lock_dir = other._lock_dir;
     _keys_dir = other._keys_dir;
@@ -75,6 +77,7 @@ Daemon::Daemon(const Daemon &other) {
 Daemon &Daemon::operator=(const Daemon &other) {
     if (this != &other) {
         _logger = other._logger;
+        _raw_logger = other._raw_logger;
         _log_dir = other._log_dir;
         _lock_dir = other._lock_dir;
         _keys_dir = other._keys_dir;
@@ -209,6 +212,12 @@ void Daemon::_accept_client(void) {
         if (_client_fds[i] == -1) {
             try {
                 _sessions[i] = std::make_unique<crypto::SecureSession>(_host_key, _authorized_clients);
+                _sessions[i]->set_raw_log([this](const std::string &label, const std::vector<uint8_t> &data, bool encrypted) {
+                    if (encrypted)
+                        _raw_logger.report_hex(label, data);
+                    else
+                        _raw_logger.report_raw(label, data);
+                });
                 if (!_sessions[i]->server_handshake(fd)) {
                     _logger.report("Secure handshake failed", WARNING);
                     _sessions[i].reset();
@@ -273,6 +282,8 @@ void Daemon::_handle_client(int index) {
         return;
     }
     buffer[n] = '\0';
+    std::vector<uint8_t> raw(reinterpret_cast<uint8_t *>(buffer), reinterpret_cast<uint8_t *>(buffer) + n);
+    _raw_logger.report_raw("recv unauthenticated", raw);
     std::string message(buffer);
     while (!message.empty() && (message.back() == '\n' || message.back() == '\r'))
         message.pop_back();
@@ -372,6 +383,7 @@ void Daemon::run(void) {
         _daemonize();
     }
     _logger.reopen();
+    _raw_logger.reopen();
     _logger.report("started. PID: " + std::to_string(getpid()));
     while (_running) {
         fd_set readfds;

@@ -2,6 +2,7 @@
 #include "RSA.hpp"
 #include "KeyDerivation.hpp"
 #include "ChaCha20Poly1305.hpp"
+#include "Zlib.hpp"
 #include <cstring>
 #include <iostream>
 #include <random>
@@ -24,13 +25,15 @@ static std::vector<uint8_t> version_to_bytes(const std::string &version) {
     return std::vector<uint8_t>(version.begin(), version.end());
 }
 
+static const size_t MAX_FRAME = 1024 * 1024;
+
 SecureSession::SecureSession(const RSAKey &host_key, const std::vector<RSAKey> &authorized_clients)
     : _state(UNINITIALIZED), _is_server(true), _host_key(host_key), _authorized_clients(authorized_clients),
-      _send_counter(0), _recv_counter(0) {}
+      _send_counter(0), _recv_counter(0), _raw_log() {}
 
 SecureSession::SecureSession(const RSAKey &user_key)
     : _state(UNINITIALIZED), _is_server(false), _user_key(user_key),
-      _send_counter(0), _recv_counter(0) {}
+      _send_counter(0), _recv_counter(0), _raw_log() {}
 
 SecureSession::~SecureSession() = default;
 
@@ -46,6 +49,20 @@ const std::string &SecureSession::peer_version() const {
     return _peer_version;
 }
 
+void SecureSession::set_raw_log(std::function<void(const std::string &label, const std::vector<uint8_t> &data, bool encrypted)> cb) {
+    _raw_log = std::move(cb);
+}
+
+void SecureSession::_log_preauth(const std::string &label, const std::vector<uint8_t> &data) {
+    if (_raw_log)
+        _raw_log(label, data, false);
+}
+
+void SecureSession::_log_cipher(const std::string &label, const std::vector<uint8_t> &data) {
+    if (_raw_log)
+        _raw_log(label, data, true);
+}
+
 bool SecureSession::_send_all(int socket_fd, const std::vector<uint8_t> &data) {
     size_t total = 0;
     while (total < data.size()) {
@@ -58,6 +75,8 @@ bool SecureSession::_send_all(int socket_fd, const std::vector<uint8_t> &data) {
 }
 
 bool SecureSession::_recv_all(int socket_fd, std::vector<uint8_t> &data, size_t len) {
+    if (len > MAX_FRAME)
+        return false;
     data.resize(len);
     size_t total = 0;
     while (total < len) {
@@ -123,14 +142,17 @@ bool SecureSession::server_handshake(int socket_fd) {
     // 1. Send version + host public key
     std::vector<uint8_t> version = version_to_bytes("matt-daemon/1.0");
     if (!_send_variable(socket_fd, version)) return false;
+    _log_preauth("send handshake version", version);
     _append_transcript(version);
     std::vector<uint8_t> host_pub = RSA::export_public_key(_host_key);
     if (!_send_variable(socket_fd, host_pub)) return false;
+    _log_preauth("send handshake host public key", host_pub);
     _append_transcript(host_pub);
 
     // 2. Receive client public key
     std::vector<uint8_t> client_pub_data;
     if (!_recv_variable(socket_fd, client_pub_data)) return false;
+    _log_preauth("recv handshake client public key", client_pub_data);
     _append_transcript(client_pub_data);
     try {
         _peer_client_key = RSA::import_public_key(client_pub_data);
@@ -145,11 +167,13 @@ bool SecureSession::server_handshake(int socket_fd) {
     // 3. Send challenge
     std::vector<uint8_t> challenge = random_bytes(32);
     if (!_send_all(socket_fd, challenge)) return false;
+    _log_preauth("send handshake challenge", challenge);
     _append_transcript(challenge);
 
     // 4. Receive signature and verify
     std::vector<uint8_t> signature;
     if (!_recv_variable(socket_fd, signature)) return false;
+    _log_preauth("recv handshake client signature", signature);
     if (!RSA::verify_pkcs1_v15(_peer_client_key, challenge, signature)) {
         std::cerr << "SecureSession: client signature verification failed" << std::endl;
         return false;
@@ -165,12 +189,15 @@ bool SecureSession::server_handshake(int socket_fd) {
     auth_msg.push_back(0x00); // success
     auth_msg.insert(auth_msg.end(), dh_pub.begin(), dh_pub.end());
     if (!_send_variable(socket_fd, auth_msg)) return false;
+    _log_preauth("send handshake auth + dh public key", auth_msg);
     if (!_send_variable(socket_fd, dh_sig)) return false;
+    _log_preauth("send handshake dh signature", dh_sig);
     _append_transcript(dh_pub);
 
     // 7. Receive client DH public key
     std::vector<uint8_t> client_dh_pub;
     if (!_recv_all(socket_fd, client_dh_pub, 256)) return false;
+    _log_preauth("recv handshake client dh public key", client_dh_pub);
     _append_transcript(client_dh_pub);
 
     // 8. Compute shared secret and derive keys
@@ -252,15 +279,22 @@ bool SecureSession::send_message(int socket_fd, MessageType type, const std::vec
     plaintext.push_back(static_cast<uint8_t>(type));
     plaintext.insert(plaintext.end(), payload.begin(), payload.end());
 
+    std::vector<uint8_t> compressed;
+    try {
+        compressed = Zlib::compress(plaintext);
+    } catch (const std::exception &) {
+        return false;
+    }
+
     std::array<uint8_t, 12> nonce = _send_nonce;
     _increment_nonce(_send_nonce, _send_counter);
 
     std::vector<uint8_t> aad(4);
-    uint32_t ciphertext_len = static_cast<uint32_t>(plaintext.size() + 16);
+    uint32_t ciphertext_len = static_cast<uint32_t>(compressed.size() + 16);
     for (int i = 0; i < 4; i++)
         aad[i] = static_cast<uint8_t>(ciphertext_len >> (24 - i * 8));
 
-    std::vector<uint8_t> sealed = ChaCha20Poly1305::seal(_send_key, nonce, plaintext, aad);
+    std::vector<uint8_t> sealed = ChaCha20Poly1305::seal(_send_key, nonce, compressed, aad);
 
     std::vector<uint8_t> packet;
     packet.reserve(4 + sealed.size());
@@ -277,15 +311,24 @@ bool SecureSession::receive_message(int socket_fd, MessageType &type, std::vecto
     uint32_t ciphertext_len = 0;
     for (int i = 0; i < 4; i++)
         ciphertext_len = (ciphertext_len << 8) | aad[i];
+    if (ciphertext_len < 16 || ciphertext_len > MAX_FRAME)
+        return false;
 
     std::vector<uint8_t> sealed;
     if (!_recv_all(socket_fd, sealed, ciphertext_len)) return false;
+
+    std::vector<uint8_t> packet;
+    packet.reserve(aad.size() + sealed.size());
+    packet.insert(packet.end(), aad.begin(), aad.end());
+    packet.insert(packet.end(), sealed.begin(), sealed.end());
+    _log_cipher("recv ciphertext", packet);
 
     std::array<uint8_t, 12> nonce = _recv_nonce;
     _increment_nonce(_recv_nonce, _recv_counter);
 
     try {
-        std::vector<uint8_t> plaintext = ChaCha20Poly1305::open(_recv_key, nonce, sealed, aad);
+        std::vector<uint8_t> compressed = ChaCha20Poly1305::open(_recv_key, nonce, sealed, aad);
+        std::vector<uint8_t> plaintext = Zlib::decompress(compressed, MAX_FRAME);
         if (plaintext.empty())
             return false;
         type = static_cast<MessageType>(plaintext[0]);

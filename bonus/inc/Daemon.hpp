@@ -2,7 +2,6 @@
 
 #include "Tintin_reporter.hpp"
 #include "SecureSession.hpp"
-#include "KeyStore.hpp"
 #include <csignal>
 #include <memory>
 #include <string>
@@ -36,15 +35,16 @@ class Daemon {
         Command _parse_command(const std::string &command) const;
 
         Tintin_reporter     _logger;
+        Tintin_reporter     _raw_logger;
         std::string         _log_dir;
         std::string         _lock_dir;
         std::string         _keys_dir;
         std::string         _lock_file_path;
-        int                 _lock_file_fd;
-        int                 _port;
-        int                 _listen_fd;
+        int                 _lock_file_fd = -1;
+        int                 _port = 4242;
+        int                 _listen_fd = -1;
         static const int    _max_clients = 3;
-        int                 _client_fds[_max_clients];
+        int                 _client_fds[_max_clients] = { -1, -1, -1 };
         std::unique_ptr<crypto::SecureSession> _sessions[_max_clients];
         crypto::RSAKey      _host_key;
         std::vector<crypto::RSAKey> _authorized_clients;
