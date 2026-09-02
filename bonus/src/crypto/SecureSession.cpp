@@ -2,7 +2,6 @@
 #include "RSA.hpp"
 #include "KeyDerivation.hpp"
 #include "ChaCha20Poly1305.hpp"
-#include "Zlib.hpp"
 #include <cstring>
 #include <iostream>
 #include <random>
@@ -279,22 +278,15 @@ bool SecureSession::send_message(int socket_fd, MessageType type, const std::vec
     plaintext.push_back(static_cast<uint8_t>(type));
     plaintext.insert(plaintext.end(), payload.begin(), payload.end());
 
-    std::vector<uint8_t> compressed;
-    try {
-        compressed = Zlib::compress(plaintext);
-    } catch (const std::exception &) {
-        return false;
-    }
-
     std::array<uint8_t, 12> nonce = _send_nonce;
     _increment_nonce(_send_nonce, _send_counter);
 
     std::vector<uint8_t> aad(4);
-    uint32_t ciphertext_len = static_cast<uint32_t>(compressed.size() + 16);
+    uint32_t ciphertext_len = static_cast<uint32_t>(plaintext.size() + 16);
     for (int i = 0; i < 4; i++)
         aad[i] = static_cast<uint8_t>(ciphertext_len >> (24 - i * 8));
 
-    std::vector<uint8_t> sealed = ChaCha20Poly1305::seal(_send_key, nonce, compressed, aad);
+    std::vector<uint8_t> sealed = ChaCha20Poly1305::seal(_send_key, nonce, plaintext, aad);
 
     std::vector<uint8_t> packet;
     packet.reserve(4 + sealed.size());
@@ -327,8 +319,7 @@ bool SecureSession::receive_message(int socket_fd, MessageType &type, std::vecto
     _increment_nonce(_recv_nonce, _recv_counter);
 
     try {
-        std::vector<uint8_t> compressed = ChaCha20Poly1305::open(_recv_key, nonce, sealed, aad);
-        std::vector<uint8_t> plaintext = Zlib::decompress(compressed, MAX_FRAME);
+        std::vector<uint8_t> plaintext = ChaCha20Poly1305::open(_recv_key, nonce, sealed, aad);
         if (plaintext.empty())
             return false;
         type = static_cast<MessageType>(plaintext[0]);

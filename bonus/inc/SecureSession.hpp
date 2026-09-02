@@ -23,7 +23,10 @@ public:
 
     enum MessageType : uint8_t {
         MSG_DATA = 0,
-        MSG_QUIT = 1
+        MSG_QUIT = 1,
+        MSG_FILE = 2,
+        MSG_COMPLETE = 3,
+        MSG_PTY = 4
     };
 
     // Server session: needs the host private key and the list of authorized client public keys.

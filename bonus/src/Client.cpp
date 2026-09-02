@@ -1,5 +1,9 @@
 #include "Client.hpp"
+#include "Command_handler.hpp"
+#include "File_io.hpp"
+#include "File_message.hpp"
 #include "KeyStore.hpp"
+#include "Pty_message.hpp"
 #include <unistd.h>
 #include <netdb.h>
 #include <sys/socket.h>
@@ -8,10 +12,13 @@
 #include <iostream>
 #include <pwd.h>
 
-Client::Client(void) : _socket_fd(-1), _port(4242), _server_address("127.0.0.1") {
+Client::Client(void) : _socket_fd(-1), _port(4242), _server_address("127.0.0.1"),
+    _incoming("get"), _in_shell(false) {
 }
 
-Client::Client(const Client &other) : _socket_fd(other._socket_fd), _port(other._port), _server_address(other._server_address), _session(nullptr) {
+Client::Client(const Client &other) : _socket_fd(other._socket_fd), _port(other._port),
+    _server_address(other._server_address), _session(nullptr), _incoming("get"),
+    _in_shell(false) {
 }
 
 Client &Client::operator=(const Client &other) {
@@ -20,6 +27,8 @@ Client &Client::operator=(const Client &other) {
         _port = other._port;
         _server_address = other._server_address;
         _session.reset();
+        _incoming = File_sink("get");
+        _in_shell = false;
     }
     return (*this);
 }
@@ -137,11 +146,103 @@ int Client::connect(const std::string &server_address, int port)
     return (0);
 }
 
+int Client::handle_line(const std::string &line, std::string &status) {
+    std::string name;
+    std::vector<std::string> args;
+
+    status.clear();
+    Command_handler::tokenize(line, name, args);
+    if (name != "upload")
+        return (0);
+    return (_upload(args, status));
+}
+
+int Client::_upload(const std::vector<std::string> &args, std::string &status) {
+    if (args.size() != 2) {
+        status = "Usage: upload <client-path> <host-path>";
+        return (1);
+    }
+    if (_socket_fd == -1 || _session == nullptr || !_session->is_established()) {
+        status = "upload: secure session required";
+        return (-1);
+    }
+
+    std::vector<uint8_t> data;
+    if (!read_local_file(args[0], data, status, "upload"))
+        return (1);
+    if (!send_file_chunks(*_session, _socket_fd, args[1], file_basename(args[0]), data)) {
+        status = "upload: failed to send file";
+        return (-1);
+    }
+    return (1);
+}
+
+std::vector<std::string> Client::completions(const std::string &line, size_t cursor) {
+    size_t index = 0;
+    Command_handler::Token token = Command_handler::token_at(line, cursor, index);
+    std::vector<Command_handler::Token> toks = Command_handler::tokens(line);
+
+    if (index == 0) {
+        std::vector<std::string> matches;
+        for (const std::string &name : Command_handler::command_names()) {
+            if (name.compare(0, token.value.size(), token.value) == 0)
+                matches.push_back(name);
+        }
+        return (matches);
+    }
+
+    std::string cmd = toks.empty() ? "" : toks[0].value;
+    bool remote = false;
+    if (cmd == "get")
+        remote = (index == 1);
+    else if (cmd == "upload")
+        remote = (index == 2);
+    else
+        return (std::vector<std::string>());
+    if (index > 2)
+        return (std::vector<std::string>());
+    if (remote)
+        return (_complete_remote(token.value));
+    return (list_path_matches(token.value));
+}
+
+std::vector<std::string> Client::_complete_remote(const std::string &prefix) {
+    std::vector<std::string> matches;
+
+    if (_socket_fd == -1 || _session == nullptr || !_session->is_established())
+        return (matches);
+    std::vector<uint8_t> payload(prefix.begin(), prefix.end());
+    if (!_session->send_message(_socket_fd, crypto::SecureSession::MSG_COMPLETE, payload))
+        return (matches);
+    crypto::SecureSession::MessageType type;
+    std::vector<uint8_t> reply;
+    if (!_session->receive_message(_socket_fd, type, reply))
+        return (matches);
+    if (type == crypto::SecureSession::MSG_FILE) {
+        std::string ignored;
+        _receive_file(reply, ignored);
+        return (matches);
+    }
+    if (type != crypto::SecureSession::MSG_COMPLETE)
+        return (matches);
+    decode_complete_list(reply, matches);
+    return (matches);
+}
+
 ssize_t Client::send(const std::string &message) {
     if (this->_socket_fd == -1) {
         return (-1);
     }
     if (this->_session != nullptr && this->_session->is_established()) {
+        if (this->_in_shell) {
+            Pty_message msg;
+            msg.kind = Pty_message::DATA;
+            msg.data.assign(message.begin(), message.end());
+            if (!this->_session->send_message(this->_socket_fd, crypto::SecureSession::MSG_PTY,
+                                              msg.encode()))
+                return (-1);
+            return (static_cast<ssize_t>(message.size()));
+        }
         std::vector<uint8_t> payload(message.begin(), message.end());
         if (!this->_session->send_message(this->_socket_fd, crypto::SecureSession::MSG_DATA, payload)) {
             return (-1);
@@ -176,6 +277,16 @@ ssize_t Client::receive(std::string &buffer, size_t max_len) {
         if (type == crypto::SecureSession::MSG_QUIT) {
             return (0);
         }
+        if (type == crypto::SecureSession::MSG_FILE) {
+            return (_receive_file(payload, buffer));
+        }
+        if (type == crypto::SecureSession::MSG_COMPLETE) {
+            buffer.clear();
+            return (1);
+        }
+        if (type == crypto::SecureSession::MSG_PTY) {
+            return (_receive_pty(payload, buffer));
+        }
         buffer.assign(payload.begin(), payload.end());
         return (static_cast<ssize_t>(buffer.size()));
     }
@@ -193,10 +304,65 @@ ssize_t Client::receive(std::string &buffer, size_t max_len) {
     return (n);
 }
 
+bool Client::send_winsize(unsigned short rows, unsigned short cols) {
+    if (_socket_fd == -1 || _session == nullptr || !_session->is_established())
+        return (false);
+    Pty_message msg;
+    msg.kind = Pty_message::WINCH;
+    msg.rows = rows;
+    msg.cols = cols;
+    return (_session->send_message(_socket_fd, crypto::SecureSession::MSG_PTY, msg.encode()));
+}
+
+bool Client::in_shell(void) const {
+    return (_in_shell);
+}
+
 bool Client::is_connected(void) const {
     return (this->_socket_fd != -1);
 }
 
 int Client::get_socket_fd(void) const {
     return (this->_socket_fd);
+}
+
+ssize_t Client::_receive_file(const std::vector<uint8_t> &payload, std::string &buffer) {
+    File_message msg;
+
+    if (!File_message::decode(payload, msg)) {
+        buffer = "get: invalid file message";
+        return (static_cast<ssize_t>(buffer.size()));
+    }
+    if (!_incoming.consume(msg, buffer))
+        return (static_cast<ssize_t>(buffer.size()));
+    if (buffer.empty())
+        return (1);
+    return (static_cast<ssize_t>(buffer.size()));
+}
+
+ssize_t Client::_receive_pty(const std::vector<uint8_t> &payload, std::string &buffer) {
+    Pty_message msg;
+
+    if (!Pty_message::decode(payload, msg)) {
+        buffer = "shell: invalid pty message";
+        return (static_cast<ssize_t>(buffer.size()));
+    }
+    if (msg.kind == Pty_message::START) {
+        _in_shell = true;
+        buffer.clear();
+        return (1);
+    }
+    if (msg.kind == Pty_message::END) {
+        _in_shell = false;
+        buffer = "Shell session ended.";
+        return (static_cast<ssize_t>(buffer.size()));
+    }
+    if (msg.kind == Pty_message::DATA) {
+        buffer.assign(msg.data.begin(), msg.data.end());
+        if (buffer.empty())
+            return (1);
+        return (static_cast<ssize_t>(buffer.size()));
+    }
+    buffer.clear();
+    return (1);
 }

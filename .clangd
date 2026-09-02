@@ -12,3 +12,14 @@ CompileFlags:
     - -std=c++17
     - -Ibonus/inc
     - -Iinc
+---
+If:
+  PathMatch: ['.*/bonus/minishellpp/.*', 'bonus/minishellpp/.*']
+CompileFlags:
+  Add:
+    - -std=c++17
+    - -Ibonus/minishellpp/inc
+    - -Ibonus/minishellpp/src/tests
+    - -Iinc
+  Remove:
+    - -Ibonus/inc

@@ -4,7 +4,10 @@
             "name": "Linux",
             "includePath": [
                 "${workspaceFolder}/inc",
-                "${workspaceFolder}/bonus/inc"
+                "${workspaceFolder}/bonus/inc",
+                "${workspaceFolder}/bonus/minishellpp/inc",
+                "${workspaceFolder}/bonus/minishellpp/src",
+                "${workspaceFolder}/bonus/minishellpp/src/tests"
             ],
             "cppStandard": "c++17",
             "compilerPath": "/usr/bin/g++",

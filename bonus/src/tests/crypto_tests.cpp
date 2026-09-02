@@ -11,7 +11,6 @@
 #include "DiffieHellman.hpp"
 #include "KeyDerivation.hpp"
 #include "KeyStore.hpp"
-#include "Zlib.hpp"
 
 #include <array>
 #include <cstdint>
@@ -190,93 +189,6 @@ void test_key_derivation(Test &t) {
 
 } // namespace
 
-void test_zlib(Test &t) {
-    t.section("Zlib (RFC 1950 / DEFLATE)");
-
-    t.expect(crypto::Zlib::adler32(nullptr, 0) == 1, "adler32 empty is 1");
-    auto hello = std::vector<uint8_t>{'h', 'e', 'l', 'l', 'o'};
-    t.expect(crypto::Zlib::adler32(hello.data(), hello.size()) == 0x062c0215, "adler32 hello");
-
-    auto empty = crypto::Zlib::decompress(Test::from_hex("789c030000000001"));
-    t.expect(empty.empty(), "decompress empty (python zlib L6)");
-    t.expect_eq(crypto::Zlib::decompress(Test::from_hex("7801010000ffff00000001")),
-                std::vector<uint8_t>(),
-                "decompress empty stored (python zlib L0)");
-    t.expect_eq(crypto::Zlib::decompress(Test::from_hex("789ccb48cdc9c90700062c0215")),
-                hello,
-                "decompress hello (python zlib L6)");
-    t.expect_eq(crypto::Zlib::decompress(Test::from_hex("7801010500faff68656c6c6f062c0215")),
-                hello,
-                "decompress hello stored (python zlib L0)");
-    t.expect_eq(crypto::Zlib::decompress(Test::from_hex("789c4b4c4a0600024d0127")),
-                std::vector<uint8_t>{'a', 'b', 'c'},
-                "decompress abc (python zlib L6)");
-
-    std::vector<uint8_t> zeros(64, 0);
-    t.expect_eq(crypto::Zlib::decompress(Test::from_hex("789c6360a00c000000400001")),
-                zeros,
-                "decompress 64 zeros (python zlib L6)");
-
-    std::string fox_s = "The quick brown fox jumps over the lazy dog. ";
-    std::string fox_repeat;
-    for (int i = 0; i < 4; i++)
-        fox_repeat += fox_s;
-    std::vector<uint8_t> fox(fox_repeat.begin(), fox_repeat.end());
-    t.expect_eq(crypto::Zlib::decompress(Test::from_hex(
-                    "789c0bc94855282ccd4cce56482aca2fcf5348cbaf50c82acd2d2856c82f4b2d52"
-                    "28014ae72456552aa4e4a7eb29840c0ec500fa60409d")),
-                fox,
-                "decompress repeated sentence (python zlib L6)");
-
-    auto roundtrip = [&](const std::vector<uint8_t> &plain, const std::string &name) {
-        std::vector<uint8_t> packed = crypto::Zlib::compress(plain);
-        t.expect_eq(crypto::Zlib::decompress(packed), plain, name);
-    };
-    roundtrip({}, "round-trip empty");
-    roundtrip(hello, "round-trip hello");
-    roundtrip(std::vector<uint8_t>(1, 0x00), "round-trip single zero");
-    roundtrip(zeros, "round-trip 64 zeros");
-    roundtrip(fox, "round-trip repeated sentence");
-
-    std::vector<uint8_t> binary(256);
-    for (int i = 0; i < 256; i++)
-        binary[static_cast<size_t>(i)] = static_cast<uint8_t>(i);
-    roundtrip(binary, "round-trip all-byte values");
-
-    std::vector<uint8_t> long_text;
-    std::string line = "Matt_daemon session compression with DEFLATE/zlib like SSH.\n";
-    for (int i = 0; i < 200; i++)
-        long_text.insert(long_text.end(), line.begin(), line.end());
-    std::vector<uint8_t> packed_long = crypto::Zlib::compress(long_text);
-    t.expect(packed_long.size() < long_text.size() / 4, "repeated text compresses well");
-    t.expect_eq(crypto::Zlib::decompress(packed_long), long_text, "round-trip long repeated text");
-
-    bool too_short = false;
-    try {
-        crypto::Zlib::decompress(Test::from_hex("789c"));
-    } catch (const std::runtime_error &) {
-        too_short = true;
-    }
-    t.expect(too_short, "truncated stream is rejected");
-
-    bool bad_sum = false;
-    try {
-        auto tampered = Test::from_hex("789ccb48cdc9c90700062c0214");
-        crypto::Zlib::decompress(tampered);
-    } catch (const std::runtime_error &) {
-        bad_sum = true;
-    }
-    t.expect(bad_sum, "bad adler32 is rejected");
-
-    bool zip_bomb = false;
-    try {
-        crypto::Zlib::decompress(Test::from_hex("789c6360a00c000000400001"), 16);
-    } catch (const std::runtime_error &) {
-        zip_bomb = true;
-    }
-    t.expect(zip_bomb, "output larger than max_out is rejected");
-}
-
 int run_crypto_tests() {
     Test t("crypto");
     try {
@@ -289,7 +201,6 @@ int run_crypto_tests() {
         test_rsa(t);
         test_diffie_hellman(t);
         test_key_derivation(t);
-        test_zlib(t);
     } catch (const std::exception &e) {
         t.expect(false, std::string("uncaught exception: ") + e.what());
     }

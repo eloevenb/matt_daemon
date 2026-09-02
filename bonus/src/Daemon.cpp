@@ -1,4 +1,9 @@
 #include "Daemon.hpp"
+#include "Command_handler.hpp"
+#include "File_io.hpp"
+#include "File_message.hpp"
+#include "Pty.hpp"
+#include "Pty_message.hpp"
 #include "SecureSession.hpp"
 #include "KeyStore.hpp"
 #include <fcntl.h>
@@ -12,14 +17,17 @@
 #include <cerrno>
 #include <cstdlib>
 #include <system_error>
+#include <cstddef>
 #include <vector>
 
 volatile std::sig_atomic_t Daemon::_running = 1;
 volatile std::sig_atomic_t Daemon::_received_signal = 0;
 
 Daemon::Daemon(void) : _lock_file_fd(-1), _port(4242), _listen_fd(-1) {
-    for (int i = 0; i < _max_clients; i++)
+    for (int i = 0; i < _max_clients; i++) {
         _client_fds[i] = -1;
+        _uploads[i] = File_sink("upload");
+    }
 
     const char *log_dir_env = getenv("MATT_LOG_DIR");
     _log_dir = log_dir_env ? log_dir_env : "/var/log/matt_daemon";
@@ -58,6 +66,7 @@ Daemon::~Daemon(void) {
 
 Daemon::Daemon(const Daemon &other) {
     _logger = other._logger;
+    _commands = other._commands;
     _raw_logger = other._raw_logger;
     _log_dir = other._log_dir;
     _lock_dir = other._lock_dir;
@@ -71,12 +80,14 @@ Daemon::Daemon(const Daemon &other) {
     for (int i = 0; i < _max_clients; i++) {
         _client_fds[i] = other._client_fds[i];
         _sessions[i].reset();
+        _uploads[i] = File_sink("upload");
     }
 }
 
 Daemon &Daemon::operator=(const Daemon &other) {
     if (this != &other) {
         _logger = other._logger;
+        _commands = other._commands;
         _raw_logger = other._raw_logger;
         _log_dir = other._log_dir;
         _lock_dir = other._lock_dir;
@@ -90,6 +101,7 @@ Daemon &Daemon::operator=(const Daemon &other) {
         for (int i = 0; i < _max_clients; i++) {
             _client_fds[i] = other._client_fds[i];
             _sessions[i].reset();
+            _uploads[i] = File_sink("upload");
         }
     }
     return (*this);
@@ -226,7 +238,7 @@ void Daemon::_accept_client(void) {
                 }
                 _client_fds[i] = fd;
                 _logger.report("Client connected and authenticated");
-                _send_response(i, "Welcome to Matt_daemon.");
+                _send_response(i, "Welcome to Matt_daemon. Use help to list commands.");
                 return;
             } catch (const std::exception &e) {
                 _logger.report(std::string("Handshake error: ") + e.what(), ERROR);
@@ -245,9 +257,7 @@ void Daemon::_handle_client(int index) {
         crypto::SecureSession::MessageType type;
         std::vector<uint8_t> payload;
         if (!_sessions[index]->receive_message(_client_fds[index], type, payload)) {
-            close(_client_fds[index]);
-            _client_fds[index] = -1;
-            _sessions[index].reset();
+            _disconnect_client(index);
             _logger.report("Client disconnected");
             return;
         }
@@ -256,13 +266,35 @@ void Daemon::_handle_client(int index) {
             _quit();
             return;
         }
+        if (type == crypto::SecureSession::MSG_FILE) {
+            _receive_upload(index, payload);
+            return;
+        }
+        if (type == crypto::SecureSession::MSG_COMPLETE) {
+            if (_ptys[index].active())
+                return;
+            std::string prefix(payload.begin(), payload.end());
+            std::vector<std::string> matches = list_path_matches(prefix);
+            if (!_sessions[index]->send_message(_client_fds[index], crypto::SecureSession::MSG_COMPLETE,
+                                                encode_complete_list(matches)))
+                _logger.report("Failed to send path completions", WARNING);
+            return;
+        }
+        if (type == crypto::SecureSession::MSG_PTY) {
+            _handle_pty(index, payload);
+            return;
+        }
+        if (_ptys[index].active()) {
+            if (!_ptys[index].write_data(payload.data(), payload.size()))
+                _stop_shell(index, true);
+            return;
+        }
         std::string message(payload.begin(), payload.end());
         while (!message.empty() && (message.back() == '\n' || message.back() == '\r'))
             message.pop_back();
         if (!message.empty()) {
             try {
-                std::string response = _handle_command(message);
-                _send_response(index, response);
+                _reply(index, _handle_command(message));
             } catch (const std::exception &) {
                 _logger.report("Failed to log client message", ERROR);
                 _send_response(index, "Error: failed to process command");
@@ -276,8 +308,7 @@ void Daemon::_handle_client(int index) {
     ssize_t n = recv(_client_fds[index], buffer, sizeof(buffer) - 1, 0);
 
     if (n <= 0) {
-        close(_client_fds[index]);
-        _client_fds[index] = -1;
+        _disconnect_client(index);
         _logger.report("Client disconnected");
         return;
     }
@@ -289,8 +320,7 @@ void Daemon::_handle_client(int index) {
         message.pop_back();
     if (!message.empty()) {
         try {
-            std::string response = _handle_command(message);
-            _send_response(index, response);
+            _reply(index, _handle_command(message));
         } catch (const std::exception &) {
             _logger.report("Failed to log client message", ERROR);
             _send_response(index, "Error: failed to process command");
@@ -299,21 +329,167 @@ void Daemon::_handle_client(int index) {
     }
 }
 
-Daemon::Command Daemon::_parse_command(const std::string &command) const {
-    if (command == "quit")
-        return (QUIT);
-    return (UNKNOWN);
+Command_handler::Result Daemon::_handle_command(const std::string &command) {
+    _logger.report("User Input: " + command);
+    Command_handler::Result result = _commands.handle(command);
+    if (result.action == Command_handler::QUIT)
+        _quit();
+    return (result);
 }
 
-std::string Daemon::_handle_command(const std::string &command) {
-    switch (_parse_command(command)) {
-        case QUIT:
-            _quit();
-            return ("Daemon is shutting down.");
-        default:
-            _logger.report("User Input: " + command);
-            return ("ACK: " + command);
+void Daemon::_reply(int index, const Command_handler::Result &result) {
+    if (result.action == Command_handler::SEND_FILE)
+        _send_file(index, result);
+    else if (result.action == Command_handler::START_SHELL)
+        _start_shell(index);
+    else
+        _send_response(index, result.response);
+}
+
+void Daemon::_send_file(int index, const Command_handler::Result &result) {
+    if (index < 0 || index >= _max_clients || _client_fds[index] == -1)
+        return;
+    if (_sessions[index] == nullptr || !_sessions[index]->is_established()) {
+        _send_response(index, "get: secure session required");
+        return;
     }
+
+    _logger.report("Sending file " + result.file_name + " (" +
+                   std::to_string(result.payload.size()) + " bytes)");
+    if (!send_file_chunks(*_sessions[index], _client_fds[index], result.dest_path,
+                          result.file_name, result.payload))
+        _logger.report("Failed to send file to client", WARNING);
+}
+
+void Daemon::_start_shell(int index) {
+    if (index < 0 || index >= _max_clients || _client_fds[index] == -1)
+        return;
+    if (_sessions[index] == nullptr || !_sessions[index]->is_established()) {
+        _send_response(index, "shell: secure session required");
+        return;
+    }
+    if (_ptys[index].active()) {
+        _send_response(index, "shell: session already active");
+        return;
+    }
+
+    std::string error;
+    if (!_ptys[index].start(Pty::resolve_binary(), std::vector<std::string>(), error)) {
+        _logger.report(error, WARNING);
+        _send_response(index, error);
+        return;
+    }
+
+    Pty_message start;
+    start.kind = Pty_message::START;
+    if (!_send_pty(index, start)) {
+        _logger.report("Failed to start shell session", WARNING);
+        _stop_shell(index, false);
+        _send_response(index, "shell: failed to notify client");
+        return;
+    }
+    _logger.report("Started shell pid " + std::to_string(_ptys[index].pid()));
+}
+
+void Daemon::_stop_shell(int index, bool notify) {
+    if (index < 0 || index >= _max_clients)
+        return;
+    if (!_ptys[index].active() && _ptys[index].pid() <= 0)
+        return;
+    _ptys[index].stop();
+    if (notify && _client_fds[index] != -1 && _sessions[index] != nullptr
+        && _sessions[index]->is_established()) {
+        Pty_message end;
+        end.kind = Pty_message::END;
+        if (!_send_pty(index, end))
+            _logger.report("Failed to send shell end", WARNING);
+    }
+    _logger.report("Shell session ended");
+}
+
+void Daemon::_pump_pty(int index) {
+    unsigned char buf[4096];
+    ssize_t n = _ptys[index].read_data(buf, sizeof(buf));
+
+    if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+            return;
+        _stop_shell(index, true);
+        return;
+    }
+    if (n == 0) {
+        _stop_shell(index, true);
+        return;
+    }
+
+    Pty_message msg;
+    msg.kind = Pty_message::DATA;
+    msg.data.assign(buf, buf + n);
+    if (!_send_pty(index, msg)) {
+        _logger.report("Failed to send shell output", WARNING);
+        _stop_shell(index, false);
+    }
+}
+
+void Daemon::_handle_pty(int index, const std::vector<uint8_t> &payload) {
+    Pty_message msg;
+
+    if (!Pty_message::decode(payload, msg))
+        return;
+    if (!_ptys[index].active())
+        return;
+    if (msg.kind == Pty_message::WINCH) {
+        _ptys[index].set_size(msg.rows, msg.cols);
+        return;
+    }
+    if (msg.kind == Pty_message::END) {
+        _stop_shell(index, true);
+        return;
+    }
+    if (msg.kind == Pty_message::DATA) {
+        if (!msg.data.empty() && !_ptys[index].write_data(msg.data.data(), msg.data.size()))
+            _stop_shell(index, true);
+    }
+}
+
+bool Daemon::_send_pty(int index, const Pty_message &msg) {
+    if (index < 0 || index >= _max_clients || _client_fds[index] == -1)
+        return (false);
+    if (_sessions[index] == nullptr || !_sessions[index]->is_established())
+        return (false);
+    return (_sessions[index]->send_message(_client_fds[index], crypto::SecureSession::MSG_PTY,
+                                           msg.encode()));
+}
+
+void Daemon::_receive_upload(int index, const std::vector<uint8_t> &payload) {
+    File_message msg;
+    std::string message;
+
+    if (!File_message::decode(payload, msg)) {
+        _send_response(index, "upload: invalid file message");
+        return;
+    }
+    if (!_uploads[index].consume(msg, message)) {
+        _logger.report(message, WARNING);
+        _send_response(index, message);
+        return;
+    }
+    if (!message.empty()) {
+        _logger.report(message);
+        _send_response(index, message);
+    }
+}
+
+void Daemon::_disconnect_client(int index) {
+    if (index < 0 || index >= _max_clients)
+        return;
+    if (_client_fds[index] != -1) {
+        close(_client_fds[index]);
+        _client_fds[index] = -1;
+    }
+    _sessions[index].reset();
+    _uploads[index].reset();
+    _ptys[index].stop();
 }
 
 void Daemon::_send_response(int index, const std::string &response) {
@@ -350,13 +526,8 @@ void Daemon::_close_sockets(void) {
         close(_listen_fd);
         _listen_fd = -1;
     }
-    for (int i = 0; i < _max_clients; i++) {
-        if (_client_fds[i] != -1) {
-            close(_client_fds[i]);
-            _client_fds[i] = -1;
-        }
-        _sessions[i].reset();
-    }
+    for (int i = 0; i < _max_clients; i++)
+        _disconnect_client(i);
 }
 
 void Daemon::_fail(const std::string &message, int errnum) {
@@ -397,6 +568,11 @@ void Daemon::run(void) {
                 if (_client_fds[i] > max_fd)
                     max_fd = _client_fds[i];
             }
+            if (_ptys[i].active()) {
+                FD_SET(_ptys[i].master_fd(), &readfds);
+                if (_ptys[i].master_fd() > max_fd)
+                    max_fd = _ptys[i].master_fd();
+            }
         }
         int activity = select(max_fd + 1, &readfds, NULL, NULL, NULL);
         if (activity < 0) {
@@ -410,6 +586,8 @@ void Daemon::run(void) {
         for (int i = 0; i < _max_clients; i++) {
             if (_client_fds[i] != -1 && FD_ISSET(_client_fds[i], &readfds))
                 _handle_client(i);
+            if (_ptys[i].active() && FD_ISSET(_ptys[i].master_fd(), &readfds))
+                _pump_pty(i);
         }
     }
     switch (_received_signal) {
